@@ -9,7 +9,8 @@ All notable changes to tunna are documented here (Keep a Changelog, semver).
 - Docker targets: a route may point at a container on a user-defined network
   (`"target": "docker://shared_net/nafa-backend"`), resolved through the
   Docker Engine API (`DOCKER_SOCK`), so nothing has to be published on the
-  host. Opt-in per network with `TUNNA_DOCKER_NETWORKS`.
+  host. Opt-in per network with `TUNNA_DOCKER_NETWORKS`. The manager form has
+  a `host port` / `docker` toggle for it.
 - `TUNNA_MANAGER_TOKEN`: when set, `/api/*` requires `Authorization: Bearer
   <token>`. The page asks for it once, the CLI sends it from the same env.
 - Startup warning when the manager is bound off loopback, where the route API

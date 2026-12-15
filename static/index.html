@@ -167,7 +167,9 @@ form#add {
 }
 #port { width: 90px; font-variant-numeric: tabular-nums; }
 #host { flex: 1; min-width: 0; }
-input {
+#target { flex: 1; min-width: 0; }
+#mode { cursor: pointer; }
+input, select {
   height: 34px;
   padding: 0 8px;
   border: 1px solid var(--field-line);
@@ -180,8 +182,8 @@ input {
   transition: border-color var(--motion), box-shadow var(--motion);
 }
 input::placeholder { color: var(--placeholder); opacity: 1; }
-input:hover { border-color: var(--muted); }
-input:focus {
+input:hover, select:hover { border-color: var(--muted); }
+input:focus, select:focus {
   outline: none;
   border-color: var(--amber);
   box-shadow: 0 0 0 2px var(--amber-soft), inset 0 1px 2px var(--shift);
@@ -367,6 +369,11 @@ input:focus-visible { outline: none; }
   <form id="add" class="panel">
     <input id="port" type="number" min="1" max="65535" placeholder="port" aria-label="port" required>
     <input id="host" type="text" placeholder="hostname, optional" aria-label="hostname, optional" spellcheck="false" autocapitalize="off">
+    <select id="mode" aria-label="route target kind">
+      <option value="host">host port</option>
+      <option value="docker">docker</option>
+    </select>
+    <input id="target" type="text" placeholder="network/container" aria-label="docker network and container" spellcheck="false" autocapitalize="off" hidden>
     <button class="primary" type="submit">Expose</button>
   </form>
 
@@ -485,16 +492,27 @@ async function mutate(method, path, body) {
   }
 }
 
+const syncMode = () => {
+  const docker = $("mode").value === "docker";
+  $("target").hidden = !docker;
+  $("target").required = docker;
+};
+$("mode").addEventListener("change", syncMode);
+syncMode();
+
 $("add").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
     showErr("");
+    const raw = $("mode").value === "docker" ? $("target").value.trim() : "";
+    const target = raw ? (raw.startsWith("docker://") ? raw : "docker://" + raw) : undefined;
     await api("/api/routes", {
       method: "POST",
-      body: JSON.stringify({ port: $("port").value, host: $("host").value }),
+      body: JSON.stringify({ port: $("port").value, host: $("host").value, target }),
     });
     $("port").value = "";
     $("host").value = "";
+    $("target").value = "";
     await refresh();
   } catch (err) { showErr(err.message); }
 });

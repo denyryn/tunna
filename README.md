@@ -209,7 +209,9 @@ route using port 3000 (when unique), else `p3000.<base_domain>`.
 ### Docker targets
 
 A route can point at a container on a user-defined Docker network instead of a
-host port, so nothing has to be published on the host:
+host port, so nothing has to be published on the host. In the manager, switch
+the target from **host port** to **docker** and type `network/container` next
+to the port; or use the API directly:
 
 ```sh
 curl -X POST localhost:8080/api/routes \
