@@ -224,11 +224,12 @@ async fn proxy_request(State(st): State<AppState>, mut req: Request<Body>) -> Re
 
     let method = req.method().clone();
     let body = Body::from_stream(req.into_body().into_data_stream());
-    let outbound = Request::builder()
+    let mut outbound = Request::builder()
         .method(method)
         .uri(format!("http://localhost:{port}{pq}"))
         .body(body)
         .expect("static proxy request parts are valid");
+    *outbound.headers_mut() = headers;
 
     let fut = st.client.request(outbound);
 
@@ -672,6 +673,57 @@ mod tests {
             port,
             enabled,
         }
+    }
+
+    fn test_state(routes: Vec<Route>) -> AppState {
+        AppState {
+            base_domain: "example.com".to_owned(),
+            data_dir: std::env::temp_dir(),
+            routes: Arc::new(RwLock::new(routes)),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_inbound_headers() {
+        // upstream answers with the headers it actually received
+        let upstream = Router::new().fallback(|req: Request| async move {
+            let seen = |n: &str| {
+                req.headers()
+                    .get(n)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            Json(json!({
+                "authorization": seen("authorization"),
+                "content-type": seen("content-type"),
+                "x-custom": seen("x-custom"),
+            }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let st = test_state(vec![route("t.example.com", port as u64, true)]);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/hello?x=1")
+            .header("host", "t.example.com")
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json")
+            .header("x-custom", "v1")
+            .body(Body::from(r#"{"a":1}"#))
+            .unwrap();
+        let res = proxy_request(State(st), req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let seen: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(seen["authorization"], "Bearer secret");
+        assert_eq!(seen["content-type"], "application/json");
+        assert_eq!(seen["x-custom"], "v1");
     }
 
     #[test]
