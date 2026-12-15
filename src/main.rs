@@ -34,6 +34,7 @@ struct AppState {
     data_dir: PathBuf,
     routes: Arc<RwLock<Vec<Route>>>,
     client: Client<HttpConnector, Body>,
+    manager_token: Option<String>,
 }
 
 type ApiResult = Result<Response, (StatusCode, Json<Value>)>;
@@ -356,15 +357,45 @@ async fn not_found() -> Response {
     api_err(StatusCode::NOT_FOUND, "not found").into_response()
 }
 
+/// `Authorization: Bearer <TUNNA_MANAGER_TOKEN>`
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    let given = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+async fn require_token(State(st): State<AppState>, req: Request, next: axum::middleware::Next) -> Response {
+    if let Some(token) = st.manager_token.as_deref() {
+        if !authorized(req.headers(), token) {
+            return api_err(StatusCode::UNAUTHORIZED, "manager token required").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 fn api_router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(ui))
-        .route("/index.html", get(ui))
+    let api = Router::new()
         .route("/api/routes", get(get_routes).post(post_route))
         .route(
             "/api/routes/{host}",
             patch(patch_route).delete(delete_route),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_token,
+        ));
+    Router::new()
+        .route("/", get(ui))
+        .route("/index.html", get(ui))
+        .merge(api)
         .fallback(not_found)
         .with_state(state)
 }
@@ -441,10 +472,17 @@ async fn manager(method: &str, path: &str, body: Option<Value>) -> Result<(u16, 
     let base = env("TUNNA_MANAGER", "http://127.0.0.1:8080");
     let uri = format!("{}{}", base.trim_end_matches('/'), path);
     let client = Client::builder(TokioExecutor::new()).build_http();
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method(method)
         .uri(&uri)
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    if let Some(token) = std::env::var("TUNNA_MANAGER_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+    {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let req = req
         .body(Body::from(match body {
             Some(v) => serde_json::to_vec(&v).unwrap(),
             None => Vec::new(),
@@ -530,6 +568,9 @@ async fn main() {
         data_dir: data_dir.clone(),
         routes: Arc::new(RwLock::new(load_routes(&data_dir))),
         client: Client::builder(TokioExecutor::new()).build_http(),
+        manager_token: std::env::var("TUNNA_MANAGER_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty()),
     };
 
     let manager_addr: std::net::SocketAddr = format!(
@@ -542,6 +583,20 @@ async fn main() {
     let proxy_addr: std::net::SocketAddr = format!("0.0.0.0:{}", env("LISTEN_PORT", "8088"))
         .parse()
         .expect("invalid LISTEN_PORT");
+
+    if !manager_addr.ip().is_loopback() {
+        eprintln!("warning: the manager is bound to {manager_addr}, not loopback.");
+        if st.manager_token.is_some() {
+            eprintln!("  /api/* requires Authorization: Bearer $TUNNA_MANAGER_TOKEN");
+        } else {
+            eprintln!("  it is unauthenticated: anyone who can reach it can add and delete routes");
+            eprintln!("  set TUNNA_MANAGER_TOKEN to require a bearer token");
+        }
+        eprintln!(
+            "  safer for tailnet access: MANAGER_BIND=127.0.0.1 plus `tailscale serve {}`",
+            manager_addr.port()
+        );
+    }
 
     let manager_listener = bind_listener(manager_addr, "manager").await;
     let proxy_listener = bind_listener(proxy_addr, "proxy").await;
@@ -688,7 +743,20 @@ mod tests {
             data_dir: std::env::temp_dir(),
             routes: Arc::new(RwLock::new(routes)),
             client: Client::builder(TokioExecutor::new()).build_http(),
+            manager_token: None,
         }
+    }
+
+    #[test]
+    fn manager_token_check() {
+        let mut h = HeaderMap::new();
+        assert!(!authorized(&h, "sekrit"));
+        h.insert("authorization", HeaderValue::from_static("Bearer nope"));
+        assert!(!authorized(&h, "sekrit"));
+        h.insert("authorization", HeaderValue::from_static("Bearer sekrit"));
+        assert!(authorized(&h, "sekrit"));
+        h.insert("authorization", HeaderValue::from_static("Basic sekrit"));
+        assert!(!authorized(&h, "sekrit"));
     }
 
     #[tokio::test]

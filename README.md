@@ -112,6 +112,7 @@ defaults except the token:
 | `LISTEN_PORT`  | `8088`           | what the tunnel connector points at        |
 | `MANAGER_BIND` | `127.0.0.1`      | where the web UI listens                  |
 | `MANAGER_PORT` | `8080`           | web UI port                               |
+| `TUNNA_MANAGER_TOKEN` | (none)    | if set, `/api/*` wants `Authorization: Bearer <token>` |
 | `DATA_DIR`     | `./data`         | houses `routes.json`                      |
 
 Put them in a `.env` file in the project directory, or the ones systemd needs
@@ -123,6 +124,13 @@ BASE_DOMAIN=example.com
 LISTEN_PORT=8088
 MANAGER_PORT=8080
 ```
+
+Binding the manager beyond loopback (`MANAGER_BIND=0.0.0.0`, e.g. to reach it
+from another Tailscale device) makes its API reachable from the network, and
+that API has no login by default. tunna prints a warning when you do it. Either
+set `TUNNA_MANAGER_TOKEN` — then every `/api/*` call and the web UI need
+`Authorization: Bearer <token>` (`tunna`'s CLI sends it from the same env) — or
+keep `MANAGER_BIND=127.0.0.1` and publish it with `tailscale serve 8080`.
 
 ## 4. Try it without systemd
 
@@ -213,10 +221,11 @@ upgrade without touching your data.
 
 ## Good to know
 
-- The manager UI has no login. It binds `127.0.0.1` by default and nothing on
-  the internet can reach it directly. Do not expose it through a tunnel route
-  unless you front it with Cloudflare Access: anything on the tunnel is
-  public otherwise.
+- The manager has no user accounts. It binds `127.0.0.1` by default and
+  nothing on the internet can reach it directly. Bound wider, set
+  `TUNNA_MANAGER_TOKEN`: `/api/*` then wants a bearer token and the page asks
+  for it once. Do not expose the manager through a tunnel route unless you
+  front it with Cloudflare Access: anything on the tunnel is public otherwise.
 - A request for a hostname that is not in the table gets a plain `404 no
   tunnel route for this host`. A route pointing at a dead port gets `502`.
 - Hostnames are validated: lowercase letters, digits, dashes, at least two

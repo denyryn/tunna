@@ -69,6 +69,9 @@ TUNNEL_TOKEN=
 BASE_DOMAIN=example.com
 # LISTEN_PORT=8088
 # MANAGER_PORT=8080
+# MANAGER_BIND=127.0.0.1
+# require this bearer token on the manager API (set it if MANAGER_BIND is not loopback)
+# TUNNA_MANAGER_TOKEN=
 ENV
   NEEDS_TOKEN=1
 elif grep -q '^TUNNEL_TOKEN=..*' "$TUNNA_ENV"; then

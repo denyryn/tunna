@@ -386,9 +386,19 @@ input:focus-visible { outline: none; }
 <script>
 const $ = (id) => document.getElementById(id);
 let baseDomain = "";
+let token = localStorage.getItem("tunna_token") || "";
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+async function api(path, opts = {}, retried = false) {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = "Bearer " + token;
+  const res = await fetch(path, { ...opts, headers });
+  if (res.status === 401 && !retried) {
+    const entered = prompt("Manager token (TUNNA_MANAGER_TOKEN):");
+    if (!entered) throw new Error("manager token required");
+    token = entered.trim();
+    localStorage.setItem("tunna_token", token);
+    return api(path, opts, true);
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
