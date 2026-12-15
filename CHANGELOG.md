@@ -2,7 +2,7 @@
 
 All notable changes to tunna are documented here (Keep a Changelog, semver).
 
-## 0.3.6 - 2026-12-15
+## 0.3.7 - 2026-12-15
 
 ### Added
 
