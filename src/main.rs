@@ -281,7 +281,7 @@ async fn get_routes(State(st): State<AppState>) -> Json<Value> {
         let guard = st.routes.read().unwrap();
         guard.as_slice().to_vec()
     };
-    Json(json!({ "base_domain": st.base_domain, "routes": snapshot }))
+    Json(json!({ "base_domain": st.base_domain, "version": env!("CARGO_PKG_VERSION"), "routes": snapshot }))
 }
 
 async fn post_route(State(st): State<AppState>, body: Body) -> ApiResult {

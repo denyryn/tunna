@@ -337,6 +337,8 @@ footer {
   font-family: var(--font-mono);
 }
 footer img { width: 14px; height: 14px; opacity: .6; }
+footer .ver { margin-left: auto; font-variant-numeric: tabular-nums; }
+footer .ver:empty { display: none; }
 :where(button, input, [tabindex]):focus-visible {
   outline: 2px solid var(--amber);
   outline-offset: 2px;
@@ -378,6 +380,7 @@ input:focus-visible { outline: none; }
   <footer>
     <img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M7 23V16a9 9 0 0 1 18 0v7' fill='none' stroke='%23e8dcbe' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
     <span>tunnel owned by cloudflared, routing by tunna</span>
+    <span class="ver" id="ver"></span>
   </footer>
 </main>
 <script>
@@ -456,6 +459,7 @@ async function refresh() {
     $("domain").textContent = baseDomain;
     $("wildcard").textContent = baseDomain;
   }
+  $("ver").textContent = data.version ? "v" + data.version : "";
   render(data.routes);
 }
 
@@ -464,7 +468,11 @@ async function mutate(method, path, body) {
     showErr("");
     await api(path, { method, body: body ? JSON.stringify(body) : undefined });
     await refresh();
-  } catch (e) { showErr(e.message); }
+  } catch (e) {
+    showErr(e.message);
+    // the switch/row only shows what the manager actually stored
+    refresh().catch(() => {});
+  }
 }
 
 $("add").addEventListener("submit", async (e) => {
