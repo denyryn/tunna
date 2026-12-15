@@ -31,13 +31,34 @@ cd "$TMP"
 # ---- fetch + verify ------------------------------------------------------
 
 if [ "$TUNNA_VERSION" = latest ]; then
-  TUNNA_VERSION="$(curl -fsSL https://api.github.com/repos/denyryn/tunna/releases/latest |
+  RELEASE="$(curl -fsSL https://api.github.com/repos/denyryn/tunna/releases/latest)" ||
+    { echo "could not read the latest release" >&2; exit 1; }
+  TUNNA_VERSION="$(printf '%s' "$RELEASE" |
     sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -1)"
   [ -n "$TUNNA_VERSION" ] || { echo "could not read the latest tag" >&2; exit 1; }
+else
+  RELEASE="$(curl -fsSL "https://api.github.com/repos/denyryn/tunna/releases/tags/$TUNNA_VERSION")" ||
+    { echo "could not read release $TUNNA_VERSION" >&2; exit 1; }
 fi
+
+# GitHub publishes a sha256 digest for each release asset. That is the check
+# worth trusting: the tunna.sha256 inside the tarball only proves the download
+# arrived intact, so anyone who can replace one asset can replace both.
+DIGEST="$(printf '%s' "$RELEASE" | tr -d '\n' |
+  sed -n 's/.*"name": *"tunna-x86_64-linux\.tar\.gz".*"digest": *"sha256:\([0-9a-f]*\)".*/\1/p')"
 
 echo "tunna $TUNNA_VERSION -> $TUNNA_BIN_DIR, units -> $TUNNA_UNIT_DIR"
 curl -fsSL -o t.tar.gz "https://github.com/denyryn/tunna/releases/download/$TUNNA_VERSION/tunna-x86_64-linux.tar.gz"
+
+if [ -n "$DIGEST" ]; then
+  [ "$(sha256sum t.tar.gz | cut -d' ' -f1)" = "$DIGEST" ] ||
+    { echo "tarball does not match the release asset digest, aborting" >&2; exit 1; }
+  echo "tarball matches the release asset digest"
+else
+  echo "warning: release $TUNNA_VERSION publishes no asset digest;" >&2
+  echo "  only the tarball's own checksum can be checked" >&2
+fi
+
 tar -xzf t.tar.gz
 cd dist
 
