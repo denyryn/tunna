@@ -446,7 +446,7 @@ function render(routes) {
     host.textContent = r.host;
     const chip = document.createElement("span");
     chip.className = "port-chip";
-    chip.textContent = ":" + r.port;
+    chip.textContent = (r.target ? r.target.replace("docker://", "") : "") + ":" + r.port;
     hostLine.append(host, chip);
     info.append(hostLine);
 

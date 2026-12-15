@@ -113,6 +113,8 @@ defaults except the token:
 | `MANAGER_BIND` | `127.0.0.1`      | where the web UI listens                  |
 | `MANAGER_PORT` | `8080`           | web UI port                               |
 | `TUNNA_MANAGER_TOKEN` | (none)    | if set, `/api/*` wants `Authorization: Bearer <token>` |
+| `TUNNA_DOCKER_NETWORKS` | (none) | comma-separated Docker networks `docker://` routes may use |
+| `DOCKER_SOCK`  | `/var/run/docker.sock` | engine socket used to resolve those routes |
 | `DATA_DIR`     | `./data`         | houses `routes.json`                      |
 
 Put them in a `.env` file in the project directory, or the ones systemd needs
@@ -204,6 +206,23 @@ Commands find the manager at `TUNNA_MANAGER` (default `http://127.0.0.1:8080`).
 `on`, `off` and `remove` also take `--port`: `tunna off -p 3000` finds the
 route using port 3000 (when unique), else `p3000.<base_domain>`.
 
+### Docker targets
+
+A route can point at a container on a user-defined Docker network instead of a
+host port, so nothing has to be published on the host:
+
+```sh
+curl -X POST localhost:8080/api/routes \
+  -d '{"port": 8080, "target": "docker://shared_net/nafa-backend"}'
+```
+
+tunna asks the Docker Engine (`/var/run/docker.sock`, or `DOCKER_SOCK`) for
+that container's address on `shared_net` for each request, so a container
+restart keeps working. Docker targets are opt-in per network: name the
+networks you trust in `TUNNA_DOCKER_NETWORKS=shared_net,other_net` — anything
+else is rejected at the API and by the proxy. Without `target`, a route still
+means `localhost:<port>`, so existing `routes.json` files keep working.
+
 ## Where routes live
 
 `$DATA_DIR/routes.json`. Every change is written here before tunna responds,
@@ -211,7 +230,8 @@ so the file is the source of truth across restarts:
 
 ```json
 [
-  { "host": "p3000.example.com", "port": 3000, "enabled": true }
+  { "host": "p3000.example.com", "port": 3000, "enabled": true },
+  { "host": "api.example.com", "port": 8080, "target": "docker://shared_net/nafa-backend", "enabled": true }
 ]
 ```
 
