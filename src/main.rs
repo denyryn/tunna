@@ -162,12 +162,14 @@ fn strip_hop_headers(headers: &mut HeaderMap, upgrading: bool) {
         "proxy-authorization",
         "te",
         "trailer",
-        UPGRADE.as_str(),
     ] {
         headers.remove(h);
     }
+    // an upgrade must keep advertising its protocol (websocket, h2c, ...)
     if upgrading {
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    } else {
+        headers.remove(UPGRADE);
     }
 }
 
@@ -724,6 +726,25 @@ mod tests {
         assert_eq!(seen["authorization"], "Bearer secret");
         assert_eq!(seen["content-type"], "application/json");
         assert_eq!(seen["x-custom"], "v1");
+    }
+
+    #[test]
+    fn upgrade_keeps_protocol_header() {
+        let mut h = HeaderMap::new();
+        h.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        h.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert("x-keep", HeaderValue::from_static("1"));
+        strip_hop_headers(&mut h, true);
+        assert_eq!(h.get(CONNECTION).unwrap(), "upgrade");
+        assert_eq!(h.get(UPGRADE).unwrap(), "websocket");
+        assert_eq!(h.get("x-keep").unwrap(), "1");
+
+        // a plain request must not forward Upgrade, hop-by-hop style
+        let mut plain = HeaderMap::new();
+        plain.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        strip_hop_headers(&mut plain, false);
+        assert!(plain.get(UPGRADE).is_none());
+        assert!(plain.get(CONNECTION).is_none());
     }
 
     #[test]
