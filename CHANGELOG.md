@@ -4,21 +4,41 @@ All notable changes to tunna are documented here (Keep a Changelog, semver).
 
 ## Unreleased
 
+### Added
+
+- Docker targets: a route may point at a container on a user-defined network
+  (`"target": "docker://shared_net/nafa-backend"`), resolved through the
+  Docker Engine API (`DOCKER_SOCK`), so nothing has to be published on the
+  host. Opt-in per network with `TUNNA_DOCKER_NETWORKS`.
+- `TUNNA_MANAGER_TOKEN`: when set, `/api/*` requires `Authorization: Bearer
+  <token>`. The page asks for it once, the CLI sends it from the same env.
+- Startup warning when the manager is bound off loopback, where the route API
+  is unauthenticated by default.
+- `tunna --version` / `-V`, and the running version in the manager footer.
+
 ### Fixed
 
+- Proxied requests carry their inbound headers again. CORS, `Authorization`
+  and `Content-Type` were sanitized and then dropped on the floor.
+- Upgrading requests keep `Upgrade: websocket` instead of only `Connection`,
+  so Socket.IO/Engine.IO handshakes get their `101 Switching Protocols`.
+- The manager page re-syncs the list when a change fails, instead of leaving
+  a switch flipped to a state the server never stored.
 - The route enable/disable switch threw `cb is not defined` instead of
   patching the route; it now reads the checkbox state from the event.
+
+### Changed
+
+- `install.sh` verifies the tarball against the sha256 digest GitHub publishes
+  for the release asset, not just the checksum shipped inside the tarball.
+- README step 1 now tells you to add a second public hostname for the manager
+  UI (`http://localhost:8080`, or your `MANAGER_PORT`), next to the wildcard
+  hostname that points at the proxy.
 
 ### Removed
 
 - The `tunna-tray` desktop companion: its crate, release artifact, installer
   step, and docs are gone. The web manager is the only UI.
-
-### Changed
-
-- README step 1 now tells you to add a second public hostname for the manager
-  UI (`http://localhost:8080`, or your `MANAGER_PORT`), next to the wildcard
-  hostname that points at the proxy.
 
 ## 0.3.5 - 2026-11-07
 
