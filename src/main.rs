@@ -381,6 +381,7 @@ expose <port> [host]   expose a local port (host defaults to p<port>.<base_domai
 remove <host>-or-port  delete a route
 on <target>            enable an existing route
 off <target>           disable an existing route
+-V, --version          print the tunna version
 
 target: [host] | [-p | --port] <port> — a bare or -p port finds the route
 using that port (when unique), else p<port>.<base_domain>.
@@ -606,6 +607,10 @@ async fn cli(args: Vec<String>) -> i32 {
         "off" => report(toggle_target(rest, "off", false).await),
         "help" | "-h" | "--help" => {
             print!("{CLI_USAGE}");
+            0
+        }
+        "-V" | "--version" => {
+            println!("tunna {}", env!("CARGO_PKG_VERSION"));
             0
         }
         _ => {
