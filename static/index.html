@@ -167,7 +167,9 @@ form#add {
 }
 #port { width: 90px; font-variant-numeric: tabular-nums; }
 #host { flex: 1; min-width: 0; }
-input {
+#target { flex: 1; min-width: 0; }
+#mode { cursor: pointer; }
+input, select {
   height: 34px;
   padding: 0 8px;
   border: 1px solid var(--field-line);
@@ -180,8 +182,8 @@ input {
   transition: border-color var(--motion), box-shadow var(--motion);
 }
 input::placeholder { color: var(--placeholder); opacity: 1; }
-input:hover { border-color: var(--muted); }
-input:focus {
+input:hover, select:hover { border-color: var(--muted); }
+input:focus, select:focus {
   outline: none;
   border-color: var(--amber);
   box-shadow: 0 0 0 2px var(--amber-soft), inset 0 1px 2px var(--shift);
@@ -337,6 +339,8 @@ footer {
   font-family: var(--font-mono);
 }
 footer img { width: 14px; height: 14px; opacity: .6; }
+footer .ver { margin-left: auto; font-variant-numeric: tabular-nums; }
+footer .ver:empty { display: none; }
 :where(button, input, [tabindex]):focus-visible {
   outline: 2px solid var(--amber);
   outline-offset: 2px;
@@ -365,6 +369,11 @@ input:focus-visible { outline: none; }
   <form id="add" class="panel">
     <input id="port" type="number" min="1" max="65535" placeholder="port" aria-label="port" required>
     <input id="host" type="text" placeholder="hostname, optional" aria-label="hostname, optional" spellcheck="false" autocapitalize="off">
+    <select id="mode" aria-label="route target kind">
+      <option value="host">host port</option>
+      <option value="docker">docker</option>
+    </select>
+    <input id="target" type="text" placeholder="network/container" aria-label="docker network and container" spellcheck="false" autocapitalize="off" hidden>
     <button class="primary" type="submit">Expose</button>
   </form>
 
@@ -378,14 +387,25 @@ input:focus-visible { outline: none; }
   <footer>
     <img alt="" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M7 23V16a9 9 0 0 1 18 0v7' fill='none' stroke='%23e8dcbe' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E">
     <span>tunnel owned by cloudflared, routing by tunna</span>
+    <span class="ver" id="ver"></span>
   </footer>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
 let baseDomain = "";
+let token = localStorage.getItem("tunna_token") || "";
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+async function api(path, opts = {}, retried = false) {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = "Bearer " + token;
+  const res = await fetch(path, { ...opts, headers });
+  if (res.status === 401 && !retried) {
+    const entered = prompt("Manager token (TUNNA_MANAGER_TOKEN):");
+    if (!entered) throw new Error("manager token required");
+    token = entered.trim();
+    localStorage.setItem("tunna_token", token);
+    return api(path, opts, true);
+  }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
@@ -433,7 +453,7 @@ function render(routes) {
     host.textContent = r.host;
     const chip = document.createElement("span");
     chip.className = "port-chip";
-    chip.textContent = ":" + r.port;
+    chip.textContent = (r.target ? r.target.replace("docker://", "") : "") + ":" + r.port;
     hostLine.append(host, chip);
     info.append(hostLine);
 
@@ -456,6 +476,7 @@ async function refresh() {
     $("domain").textContent = baseDomain;
     $("wildcard").textContent = baseDomain;
   }
+  $("ver").textContent = data.version ? "v" + data.version : "";
   render(data.routes);
 }
 
@@ -464,19 +485,34 @@ async function mutate(method, path, body) {
     showErr("");
     await api(path, { method, body: body ? JSON.stringify(body) : undefined });
     await refresh();
-  } catch (e) { showErr(e.message); }
+  } catch (e) {
+    showErr(e.message);
+    // the switch/row only shows what the manager actually stored
+    refresh().catch(() => {});
+  }
 }
+
+const syncMode = () => {
+  const docker = $("mode").value === "docker";
+  $("target").hidden = !docker;
+  $("target").required = docker;
+};
+$("mode").addEventListener("change", syncMode);
+syncMode();
 
 $("add").addEventListener("submit", async (e) => {
   e.preventDefault();
   try {
     showErr("");
+    const raw = $("mode").value === "docker" ? $("target").value.trim() : "";
+    const target = raw ? (raw.startsWith("docker://") ? raw : "docker://" + raw) : undefined;
     await api("/api/routes", {
       method: "POST",
-      body: JSON.stringify({ port: $("port").value, host: $("host").value }),
+      body: JSON.stringify({ port: $("port").value, host: $("host").value, target }),
     });
     $("port").value = "";
     $("host").value = "";
+    $("target").value = "";
     await refresh();
   } catch (err) { showErr(err.message); }
 });

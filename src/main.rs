@@ -20,6 +20,9 @@ const INDEX_HTML: &str = include_str!("../static/index.html");
 struct Route {
     host: String,
     port: u64,
+    /// `docker://<network>/<container>`; absent means `localhost:<port>`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
     #[serde(default = "default_true")]
     enabled: bool,
 }
@@ -34,6 +37,8 @@ struct AppState {
     data_dir: PathBuf,
     routes: Arc<RwLock<Vec<Route>>>,
     client: Client<HttpConnector, Body>,
+    manager_token: Option<String>,
+    docker_sock: PathBuf,
 }
 
 type ApiResult = Result<Response, (StatusCode, Json<Value>)>;
@@ -144,11 +149,112 @@ fn persist(routes: &[Route], data_dir: &PathBuf) {
     std::fs::rename(&tmp, data_dir.join("routes.json")).expect("cannot replace routes file");
 }
 
-fn route_for(routes: &[Route], host: &str) -> Option<u64> {
+fn route_for(routes: &[Route], host: &str) -> Option<Route> {
     routes
         .iter()
         .find(|r| r.host == host && r.enabled)
-        .map(|r| r.port)
+        .cloned()
+}
+
+// ---- docker targets (Docker Engine API over the unix socket) ----
+
+/// `docker://<network>/<container>` -> (network, container)
+fn docker_target(target: &str) -> Option<(&str, &str)> {
+    let rest = target.strip_prefix("docker://")?;
+    let (network, container) = rest.split_once('/')?;
+    (is_docker_name(network) && is_docker_name(container)).then_some((network, container))
+}
+
+/// charset check, so a name can never travel into the docker API path
+fn is_docker_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    name.len() <= 63
+        && first.is_ascii_alphanumeric()
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '-')
+}
+
+/// docker targets are opt-in per network: the manager API is the trust boundary
+fn docker_network_allowed(network: &str) -> bool {
+    env("TUNNA_DOCKER_NETWORKS", "")
+        .split(',')
+        .any(|n| n.trim() == network)
+}
+
+/// one HTTP/1.1 GET on the docker socket; `Connection: close` keeps it simple
+async fn docker_get(sock: &std::path::Path, path: &str) -> Result<Vec<u8>, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let unreachable = |e: std::io::Error| {
+        format!("cannot reach the docker socket {}: {e}", sock.display())
+    };
+    let mut stream = tokio::net::UnixStream::connect(sock)
+        .await
+        .map_err(unreachable)?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .map_err(unreachable)?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.map_err(unreachable)?;
+
+    let split = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed docker response")?;
+    let head = String::from_utf8_lossy(&buf[..split]).to_ascii_lowercase();
+    if !head.starts_with("http/1.1 200") {
+        return Err(format!(
+            "docker api: {}",
+            head.lines().next().unwrap_or("no status line")
+        ));
+    }
+    let body = &buf[split + 4..];
+    if head.contains("transfer-encoding: chunked") {
+        dechunk(body)
+    } else {
+        Ok(body.to_vec())
+    }
+}
+
+fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let eol = body
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or("truncated chunked body")?;
+        let size = usize::from_str_radix(
+            std::str::from_utf8(&body[..eol])
+                .map_err(|_| "bad chunk size")?
+                .trim(),
+            16,
+        )
+        .map_err(|_| "bad chunk size")?;
+        body = &body[eol + 2..];
+        if size == 0 {
+            return Ok(out);
+        }
+        out.extend_from_slice(body.get(..size).ok_or("truncated chunk")?);
+        body = body.get(size + 2..).unwrap_or(&[]);
+    }
+}
+
+/// address of a container's published port on a user-defined network
+async fn docker_addr(
+    sock: &std::path::Path,
+    network: &str,
+    container: &str,
+) -> Result<String, String> {
+    let body = docker_get(sock, &format!("/containers/{container}/json")).await?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| format!("docker api: {e}"))?;
+    v["NetworkSettings"]["Networks"][network]["IPAddress"]
+        .as_str()
+        .filter(|ip| !ip.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("container {container} has no address on {network}"))
 }
 
 // ---- reverse proxy listener ----
@@ -162,12 +268,14 @@ fn strip_hop_headers(headers: &mut HeaderMap, upgrading: bool) {
         "proxy-authorization",
         "te",
         "trailer",
-        UPGRADE.as_str(),
     ] {
         headers.remove(h);
     }
+    // an upgrade must keep advertising its protocol (websocket, h2c, ...)
     if upgrading {
         headers.insert(CONNECTION, HeaderValue::from_static("upgrade"));
+    } else {
+        headers.remove(UPGRADE);
     }
 }
 
@@ -192,15 +300,36 @@ async fn proxy_request(State(st): State<AppState>, mut req: Request<Body>) -> Re
         .trim()
         .to_lowercase();
 
-    let port = {
+    let route = {
         let snapshot: Vec<Route> = {
             let guard = st.routes.read().unwrap();
             guard.as_slice().to_vec()
         };
         route_for(&snapshot, &host)
     };
-    let Some(port) = port else {
+    let Some(route) = route else {
         return plain(StatusCode::NOT_FOUND, "no tunnel route for this host\n");
+    };
+    let port = route.port;
+
+    let authority = match route.target.as_deref() {
+        None => format!("localhost:{port}"),
+        Some(target) => {
+            let Some((network, container)) = docker_target(target) else {
+                return plain(StatusCode::BAD_GATEWAY, "invalid docker target\n");
+            };
+            if !docker_network_allowed(network) {
+                return plain(
+                    StatusCode::FORBIDDEN,
+                    "docker network not in TUNNA_DOCKER_NETWORKS\n",
+                );
+            }
+            match docker_addr(&st.docker_sock, network, container).await {
+                Ok(ip) if ip.contains(':') => format!("[{ip}]:{port}"),
+                Ok(ip) => format!("{ip}:{port}"),
+                Err(e) => return plain(StatusCode::BAD_GATEWAY, &format!("{e}\n")),
+            }
+        }
     };
 
     let upgrading = req
@@ -224,11 +353,12 @@ async fn proxy_request(State(st): State<AppState>, mut req: Request<Body>) -> Re
 
     let method = req.method().clone();
     let body = Body::from_stream(req.into_body().into_data_stream());
-    let outbound = Request::builder()
+    let mut outbound = Request::builder()
         .method(method)
-        .uri(format!("http://localhost:{port}{pq}"))
+        .uri(format!("http://{authority}{pq}"))
         .body(body)
         .expect("static proxy request parts are valid");
+    *outbound.headers_mut() = headers;
 
     let fut = st.client.request(outbound);
 
@@ -278,7 +408,7 @@ async fn get_routes(State(st): State<AppState>) -> Json<Value> {
         let guard = st.routes.read().unwrap();
         guard.as_slice().to_vec()
     };
-    Json(json!({ "base_domain": st.base_domain, "routes": snapshot }))
+    Json(json!({ "base_domain": st.base_domain, "version": env!("CARGO_PKG_VERSION"), "routes": snapshot }))
 }
 
 async fn post_route(State(st): State<AppState>, body: Body) -> ApiResult {
@@ -294,9 +424,28 @@ async fn post_route(State(st): State<AppState>, body: Body) -> ApiResult {
     if routes.iter().any(|r| r.host == host) {
         return Err(api_err(StatusCode::CONFLICT, format!("{host} already mapped")));
     }
+    let target = match payload.get("target").and_then(Value::as_str).map(str::trim) {
+        None | Some("") => None,
+        Some(t) => {
+            let Some((network, _)) = docker_target(t) else {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    "target must be docker://<network>/<container>",
+                ));
+            };
+            if !docker_network_allowed(network) {
+                return Err(api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("network {network} is not in TUNNA_DOCKER_NETWORKS"),
+                ));
+            }
+            Some(t.to_owned())
+        }
+    };
     let route = Route {
         host: host.clone(),
         port,
+        target,
         enabled: true,
     };
     routes.push(route.clone());
@@ -353,15 +502,45 @@ async fn not_found() -> Response {
     api_err(StatusCode::NOT_FOUND, "not found").into_response()
 }
 
+/// `Authorization: Bearer <TUNNA_MANAGER_TOKEN>`
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    let given = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    given.len() == token.len()
+        && given
+            .bytes()
+            .zip(token.bytes())
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+async fn require_token(State(st): State<AppState>, req: Request, next: axum::middleware::Next) -> Response {
+    if let Some(token) = st.manager_token.as_deref() {
+        if !authorized(req.headers(), token) {
+            return api_err(StatusCode::UNAUTHORIZED, "manager token required").into_response();
+        }
+    }
+    next.run(req).await
+}
+
 fn api_router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(ui))
-        .route("/index.html", get(ui))
+    let api = Router::new()
         .route("/api/routes", get(get_routes).post(post_route))
         .route(
             "/api/routes/{host}",
             patch(patch_route).delete(delete_route),
         )
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_token,
+        ));
+    Router::new()
+        .route("/", get(ui))
+        .route("/index.html", get(ui))
+        .merge(api)
         .fallback(not_found)
         .with_state(state)
 }
@@ -378,6 +557,7 @@ expose <port> [host]   expose a local port (host defaults to p<port>.<base_domai
 remove <host>-or-port  delete a route
 on <target>            enable an existing route
 off <target>           disable an existing route
+-V, --version          print the tunna version
 
 target: [host] | [-p | --port] <port> — a bare or -p port finds the route
 using that port (when unique), else p<port>.<base_domain>.
@@ -437,10 +617,17 @@ async fn manager(method: &str, path: &str, body: Option<Value>) -> Result<(u16, 
     let base = env("TUNNA_MANAGER", "http://127.0.0.1:8080");
     let uri = format!("{}{}", base.trim_end_matches('/'), path);
     let client = Client::builder(TokioExecutor::new()).build_http();
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method(method)
         .uri(&uri)
-        .header("content-type", "application/json")
+        .header("content-type", "application/json");
+    if let Some(token) = std::env::var("TUNNA_MANAGER_TOKEN")
+        .ok()
+        .filter(|t| !t.is_empty())
+    {
+        req = req.header("authorization", format!("Bearer {token}"));
+    }
+    let req = req
         .body(Body::from(match body {
             Some(v) => serde_json::to_vec(&v).unwrap(),
             None => Vec::new(),
@@ -526,6 +713,10 @@ async fn main() {
         data_dir: data_dir.clone(),
         routes: Arc::new(RwLock::new(load_routes(&data_dir))),
         client: Client::builder(TokioExecutor::new()).build_http(),
+        manager_token: std::env::var("TUNNA_MANAGER_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty()),
+        docker_sock: PathBuf::from(env("DOCKER_SOCK", "/var/run/docker.sock")),
     };
 
     let manager_addr: std::net::SocketAddr = format!(
@@ -538,6 +729,20 @@ async fn main() {
     let proxy_addr: std::net::SocketAddr = format!("0.0.0.0:{}", env("LISTEN_PORT", "8088"))
         .parse()
         .expect("invalid LISTEN_PORT");
+
+    if !manager_addr.ip().is_loopback() {
+        eprintln!("warning: the manager is bound to {manager_addr}, not loopback.");
+        if st.manager_token.is_some() {
+            eprintln!("  /api/* requires Authorization: Bearer $TUNNA_MANAGER_TOKEN");
+        } else {
+            eprintln!("  it is unauthenticated: anyone who can reach it can add and delete routes");
+            eprintln!("  set TUNNA_MANAGER_TOKEN to require a bearer token");
+        }
+        eprintln!(
+            "  safer for tailnet access: MANAGER_BIND=127.0.0.1 plus `tailscale serve {}`",
+            manager_addr.port()
+        );
+    }
 
     let manager_listener = bind_listener(manager_addr, "manager").await;
     let proxy_listener = bind_listener(proxy_addr, "proxy").await;
@@ -605,6 +810,10 @@ async fn cli(args: Vec<String>) -> i32 {
             print!("{CLI_USAGE}");
             0
         }
+        "-V" | "--version" => {
+            println!("tunna {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
         _ => {
             eprintln!("unknown command: {cmd}\n\n{CLI_USAGE}");
             2
@@ -670,8 +879,165 @@ mod tests {
         Route {
             host: host.to_owned(),
             port,
+            target: None,
             enabled,
         }
+    }
+
+    fn test_state(routes: Vec<Route>) -> AppState {
+        AppState {
+            base_domain: "example.com".to_owned(),
+            data_dir: std::env::temp_dir(),
+            routes: Arc::new(RwLock::new(routes)),
+            client: Client::builder(TokioExecutor::new()).build_http(),
+            manager_token: None,
+            docker_sock: PathBuf::from("/nonexistent/docker.sock"),
+        }
+    }
+
+    #[test]
+    fn docker_target_parsing() {
+        assert_eq!(
+            docker_target("docker://shared_net/nafa-backend"),
+            Some(("shared_net", "nafa-backend"))
+        );
+        assert_eq!(docker_target("docker://shared_net"), None);
+        assert_eq!(docker_target("docker:///backend"), None);
+        assert_eq!(docker_target("docker://net/"), None);
+        assert_eq!(docker_target("docker://net/../etc"), None);
+        assert_eq!(docker_target("docker://../x"), None);
+        assert_eq!(docker_target("docker://-net/app"), None);
+        assert_eq!(docker_target("docker://net/back end"), None);
+        assert_eq!(docker_target("docker://net/back;rm"), None);
+        assert_eq!(docker_target("http://localhost:3000"), None);
+    }
+
+    #[test]
+    fn dechunk_decodes_frames() {
+        assert_eq!(dechunk(b"4\r\nabcd\r\n0\r\n\r\n").unwrap(), b"abcd");
+        assert_eq!(
+            dechunk(b"3\r\nabc\r\n2\r\nde\r\n0\r\n\r\n").unwrap(),
+            b"abcde"
+        );
+        assert!(dechunk(b"9\r\nab").is_err()); // truncated
+        assert!(dechunk(b"zz\r\nab\r\n").is_err()); // not hex
+    }
+
+    #[tokio::test]
+    async fn docker_addr_reads_container_network_ip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let sock = std::env::temp_dir().join("tunna-test-docker.sock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let mut req = [0u8; 512];
+                let read = s.read(&mut req).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&req[..read]).to_ascii_lowercase();
+                if req.contains("missing") {
+                    let _ = s
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                    continue;
+                }
+                // docker answers container inspect chunked
+                let json =
+                    r#"{"NetworkSettings":{"Networks":{"shared_net":{"IPAddress":"172.18.0.7"}}}}"#;
+                let body = format!("{:x}\r\n{json}\r\n0\r\n\r\n", json.len());
+                let res =
+                    format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}");
+                let _ = s.write_all(res.as_bytes()).await;
+            }
+        });
+
+        assert_eq!(
+            docker_addr(&sock, "shared_net", "backend").await.unwrap(),
+            "172.18.0.7"
+        );
+        assert!(docker_addr(&sock, "other_net", "backend").await.is_err());
+        assert!(docker_addr(&sock, "shared_net", "missing").await.is_err());
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn docker_addr_reports_a_missing_socket() {
+        let e = docker_addr(&PathBuf::from("/nonexistent/docker.sock"), "n", "c")
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("cannot reach the docker socket"), "{e}");
+    }
+
+    #[test]
+    fn manager_token_check() {
+        let mut h = HeaderMap::new();
+        assert!(!authorized(&h, "sekrit"));
+        h.insert("authorization", HeaderValue::from_static("Bearer nope"));
+        assert!(!authorized(&h, "sekrit"));
+        h.insert("authorization", HeaderValue::from_static("Bearer sekrit"));
+        assert!(authorized(&h, "sekrit"));
+        h.insert("authorization", HeaderValue::from_static("Basic sekrit"));
+        assert!(!authorized(&h, "sekrit"));
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_inbound_headers() {
+        // upstream answers with the headers it actually received
+        let upstream = Router::new().fallback(|req: Request| async move {
+            let seen = |n: &str| {
+                req.headers()
+                    .get(n)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            Json(json!({
+                "authorization": seen("authorization"),
+                "content-type": seen("content-type"),
+                "x-custom": seen("x-custom"),
+            }))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+
+        let st = test_state(vec![route("t.example.com", port as u64, true)]);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/hello?x=1")
+            .header("host", "t.example.com")
+            .header("authorization", "Bearer secret")
+            .header("content-type", "application/json")
+            .header("x-custom", "v1")
+            .body(Body::from(r#"{"a":1}"#))
+            .unwrap();
+        let res = proxy_request(State(st), req).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let seen: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(seen["authorization"], "Bearer secret");
+        assert_eq!(seen["content-type"], "application/json");
+        assert_eq!(seen["x-custom"], "v1");
+    }
+
+    #[test]
+    fn upgrade_keeps_protocol_header() {
+        let mut h = HeaderMap::new();
+        h.insert(CONNECTION, HeaderValue::from_static("Upgrade"));
+        h.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        h.insert("x-keep", HeaderValue::from_static("1"));
+        strip_hop_headers(&mut h, true);
+        assert_eq!(h.get(CONNECTION).unwrap(), "upgrade");
+        assert_eq!(h.get(UPGRADE).unwrap(), "websocket");
+        assert_eq!(h.get("x-keep").unwrap(), "1");
+
+        // a plain request must not forward Upgrade, hop-by-hop style
+        let mut plain = HeaderMap::new();
+        plain.insert(UPGRADE, HeaderValue::from_static("websocket"));
+        strip_hop_headers(&mut plain, false);
+        assert!(plain.get(UPGRADE).is_none());
+        assert!(plain.get(CONNECTION).is_none());
     }
 
     #[test]
@@ -725,10 +1091,13 @@ mod tests {
             route("a.example.com", 8000, true),
             route("b.example.com", 8001, false),
         ];
-        assert_eq!(route_for(&routes, "a.example.com"), Some(8000));
-        assert_eq!(route_for(&routes, "b.example.com"), None);
-        assert_eq!(route_for(&routes, "c.example.com"), None);
-        assert_eq!(route_for(&routes, "a.example.com."), None);
+        assert_eq!(
+            route_for(&routes, "a.example.com").map(|r| r.port),
+            Some(8000)
+        );
+        assert_eq!(route_for(&routes, "b.example.com").map(|r| r.port), None);
+        assert_eq!(route_for(&routes, "c.example.com").map(|r| r.port), None);
+        assert_eq!(route_for(&routes, "a.example.com.").map(|r| r.port), None);
     }
 
     #[test]
